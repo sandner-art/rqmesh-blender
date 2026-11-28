@@ -13,6 +13,20 @@ def mesh_vf(me):
     return co.reshape(-1, 3), [list(p.vertices) for p in me.polygons]
 
 
+def live_subsurf(ob):
+    """The object has a Subdivision modifier shown in the viewport: its mesh is the cage."""
+    return any(m.type == 'SUBSURF' and m.show_viewport for m in ob.modifiers)
+
+
+def cage_creases(me, at=0.5):
+    """Edges of the mesh creased at least `at` (Subdivision creases), as sorted vertex pairs."""
+    a = me.attributes.get('crease_edge')
+    if a is None or a.domain != 'EDGE' or not len(me.edges): return []
+    c = np.empty(len(me.edges)); a.data.foreach_get('value', c)
+    ev = np.empty(len(me.edges) * 2, np.int64); me.edges.foreach_get('vertices', ev); ev = ev.reshape(-1, 2)
+    return [(int(min(e)), int(max(e))) for e, x in zip(ev, c) if x >= at]
+
+
 def write_uv(me, uv, name=UV_NAME):
     lay = me.uv_layers.get(name) or me.uv_layers.new(name=name)
     lay.data.foreach_set('uv', np.concatenate([np.asarray(u, float) for u in uv]).ravel())
@@ -72,26 +86,28 @@ class RQM_OT_structure_uv(bpy.types.Operator):
     bl_label = "UVs from Structure"
     bl_description = ("A new UV map ('RQMesh UV') from the mesh's structure: seams from the recovered subdivision cage, "
                       "straight-loop or per-panel layouts, or a shape-aware unwrap of a hard-surface model's parts. "
+                      "Works on a subdivided mesh or on a cage with a Subdivision modifier. "
                       "Also stores panel ids and panel coordinates for materials")
     bl_options = {'REGISTER', 'UNDO'}
 
     method: bpy.props.EnumProperty(name="Method", default='SEAMS', items=[
-        ('SEAMS', "Cage seams", "Subdivided meshes: cut along the cage's loops from its poles, creases and n-gons, merge "
-                                "the pieces while each stays nearly flat, then Blender's Unwrap"),
-        ('TRIM', "Trim sheet", "Subdivided meshes: every strip of quads along the loops laid onto the band of a trim "
-                               "sheet that fits its height, along u. Stores the band in 'rqmesh_trim_band'"),
-        ('STRAIGHT', "Straight loops", "Subdivided meshes: every patch of the cage laid out as a straight grid, so "
-                                       "the texture runs exactly along the loops (trim sheets, tiling). Distorts "
-                                       "panels that aren't rectangles"),
-        ('PANELS', "Panels", "Subdivided meshes: every cage face its own island, at its true size"),
+        ('SEAMS', "Cage seams", "Subdivided meshes and cages: cut along the cage's loops from its poles, creases "
+                                "and n-gons, merge the pieces while each stays nearly flat, then Blender's Unwrap"),
+        ('TRIM', "Trim sheet", "Subdivided meshes and cages: every strip of quads along the loops laid onto the band "
+                               "of a trim sheet that fits its height, along u. Stores the band in 'rqmesh_trim_band'"),
+        ('STRAIGHT', "Straight loops", "Subdivided meshes and cages: every patch of the cage laid out as a straight "
+                                       "grid, so the texture runs exactly along the loops (trim sheets, tiling). "
+                                       "Distorts panels that aren't rectangles"),
+        ('PANELS', "Panels", "Subdivided meshes and cages: every cage face its own island, at its true size"),
         ('PARTS', "Parts (hard surface)", "Any mesh of rigid parts: cylinders unwrapped around their axis (seam on "
                                           "the inner side), caps and other pieces box-projected in their own frame")])
     levels: bpy.props.IntProperty(name="Levels", default=0, min=0, max=4,
-                                  description="Subdivision levels to look through (0 = detect)")
+                                  description="Subdivision levels to look through (0 = detect; a mesh with a "
+                                              "Subdivision modifier is then read as the cage itself)")
     panel_data: bpy.props.BoolProperty(
         name="Store panel data", default=True,
-        description="Subdivided meshes: face attribute 'rqmesh_panel' (the cage face) and UV map 'rqmesh_panel_uv' "
-                    "(position inside the panel, quads 0-1), for materials and Geometry Nodes")
+        description="Subdivided meshes and cages: face attribute 'rqmesh_panel' (the cage face) and UV map "
+                    "'rqmesh_panel_uv' (position inside the panel, quads 0-1), for materials and Geometry Nodes")
     demo: bpy.props.BoolProperty(name="Add a variation material", default=False,
                                  description="A material with a random colour per panel (or part) and darker panel edges")
     margin: bpy.props.FloatProperty(name="Island margin", default=0.005, min=0.0, max=0.1)
@@ -115,6 +131,7 @@ class RQM_OT_structure_uv(bpy.types.Operator):
 
     def execute(self, ctx):
         ob = ctx.active_object; me = ob.data; V, F = mesh_vf(me)
+        live = False
         if self.method == 'PARTS':
             uv, seg, kinds = UL.part_uvs(V, F)
             a = me.attributes.get('rqmesh_piece') or me.attributes.new('rqmesh_piece', 'INT', 'FACE')
@@ -123,13 +140,20 @@ class RQM_OT_structure_uv(bpy.types.Operator):
             nc = sum(1 for k in kinds.values() if k == 'cylinder')
             msg = f"{len(kinds)} pieces ({nc} cylinders)"; attr = 'rqmesh_piece'
         else:
-            if any(len(f) != 4 for f in F):
-                self.report({'ERROR'}, "Needs an all-quad subdivided mesh (Catmull-Clark or Simple). Use Parts, or "
-                                       "Recover Base Cage first"); return {'CANCELLED'}
-            tr = []; r = subdiv.unsubdivide(V, F, levels=self.levels or None, trace=tr)
-            if not r['levels']:
-                self.report({'ERROR'}, "No subdivision found to look through. Use Parts, or set Levels"); return {'CANCELLED'}
-            cV, cF = r['cage']
+            live = self.levels == 0 and live_subsurf(ob)
+            if live:                    # a cage under a Subdivision modifier: lay out the cage itself; the modifier
+                tr = []; cV, cF = V, F  # carries seams, UVs and face attributes to the subdivided surface
+                creases = cage_creases(me); where = "the cage (Subdivision modifier)"
+            else:
+                if any(len(f) != 4 for f in F):
+                    self.report({'ERROR'}, "Needs an all-quad subdivided mesh (Catmull-Clark or Simple), or a cage with "
+                                           "a Subdivision modifier. Use Parts, or Recover Base Cage first")
+                    return {'CANCELLED'}
+                tr = []; r = subdiv.unsubdivide(V, F, levels=self.levels or None, trace=tr)
+                if not r['levels']:
+                    self.report({'ERROR'}, "No subdivision found to look through. Use Parts, set Levels, or add a "
+                                           "Subdivision modifier to use the mesh as the cage"); return {'CANCELLED'}
+                cV, cF = r['cage']; creases = r['creases']; where = f"{len(r['levels'])} levels"
             if self.panel_data:
                 pc, pid = UL.panels(tr, cF)
                 a = me.attributes.get('rqmesh_panel') or me.attributes.new('rqmesh_panel', 'INT', 'FACE')
@@ -142,7 +166,7 @@ class RQM_OT_structure_uv(bpy.types.Operator):
                 rows, top = [], 1.0
                 for h in hs:
                     rows.append((max(top - h, 0.0), top)); top -= h
-                cu, uid, band, err = UL.trim_layout(cV, cF, rows, unit=self.unit, cuts=r['creases'], group=self.group)
+                cu, uid, band, err = UL.trim_layout(cV, cF, rows, unit=self.unit, cuts=creases, group=self.group)
                 duv, pid = UL.push_corners(tr, cu); write_uv(me, duv)
                 a = me.attributes.get('rqmesh_trim_band') or me.attributes.new('rqmesh_trim_band', 'INT', 'FACE')
                 a.data.foreach_set('value', band[pid].astype(np.int32))
@@ -151,25 +175,28 @@ class RQM_OT_structure_uv(bpy.types.Operator):
                 self.report({'INFO'}, f"UV map '{UV_NAME}': {len(set(uid.tolist()))} strips on {len(rows)} bands; "
                                       f"texel density off by x{2 ** float(np.median(np.abs(err))):.2f} (median)")
                 return {'FINISHED'}
-            cu, ch = UL.cage_layout(cV, cF, 'panels' if self.method == 'PANELS' else 'patches', cuts=r['creases'])
+            cu, ch = UL.cage_layout(cV, cF, 'panels' if self.method == 'PANELS' else 'patches', cuts=creases)
             duv, _ = UL.push_corners(tr, cu)
             if self.method == 'SEAMS':
                 if self.merge > 0:
-                    ch = UL.merge_charts(cV, cF, ch, cuts=r['creases'], max_curv=self.merge)
+                    ch = UL.merge_charts(cV, cF, ch, cuts=creases, max_curv=self.merge)
                     _, pid = UL.panels(tr, cF); duv = [np.full((len(f), 2), float(ch[pid[i]])) for i, f in enumerate(F)]
                 set_seams(me, F, duv); lay = me.uv_layers.get(UV_NAME) or me.uv_layers.new(name=UV_NAME)
                 me.uv_layers.active = lay
-                edit_all(ctx, ob, lambda: bpy.ops.uv.unwrap(method='ANGLE_BASED', margin=self.margin))
+                edit_all(ctx, ob, lambda: bpy.ops.uv.unwrap(method='ANGLE_BASED', margin=self.margin,
+                                                            use_subsurf_data=live))
             else:
                 write_uv(me, duv); edit_all(ctx, ob, lambda: bpy.ops.uv.pack_islands(rotate=False, margin=self.margin))
-            msg = f"{len(r['levels'])} levels, {len(cF)} panels, {len(set(ch.tolist()))} islands"; attr = 'rqmesh_panel'
+            msg = f"{where}, {len(cF)} panels, {len(set(ch.tolist()))} islands"; attr = 'rqmesh_panel'
         if me.uv_layers.get(UV_NAME):
             me.uv_layers.active = me.uv_layers[UV_NAME]
             for lay in me.uv_layers:
                 lay.active_render = lay.name == UV_NAME
         if self.demo and (self.method == 'PARTS' or self.panel_data):
             demo_material(ob, attr)
-        self.report({'INFO'}, f"UV map '{UV_NAME}': {msg}")
+        hint = ("; seams are on the cage. For the least stretch, apply the modifier first"
+                if live and self.method == 'SEAMS' else "")
+        self.report({'INFO'}, f"UV map '{UV_NAME}': {msg}{hint}")
         return {'FINISHED'}
 
 

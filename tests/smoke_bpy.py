@@ -249,6 +249,46 @@ try:
 except Exception:
     traceback.print_exc(); failures.append('uvs from structure raised')
 
+
+# A cage with a live Subdivision modifier is read as the cage itself (seams on its edges, one panel per face), and
+# Keep edited parts is exact on a mesh subdivided with Use Limit Surface (Blender's default)
+try:
+    import numpy as np, bmesh
+    for o in list(bpy.data.objects): bpy.data.objects.remove(o)
+    bpy.ops.mesh.primitive_cube_add(); cube = bpy.context.active_object
+    cube.modifiers.new('s', 'SUBSURF').levels = 2
+    r = bpy.ops.mesh.rqmesh_structure_uv(method='SEAMS', merge=0.0); me = cube.data
+    pan = np.empty(len(me.polygons), np.int32); me.attributes['rqmesh_panel'].data.foreach_get('value', pan)
+    seams = sum(e.use_seam for e in me.edges)
+    ok = 'FINISHED' in r and len(me.polygons) == 6 and sorted(pan.tolist()) == list(range(6)) and seams == 12 \
+        and len(cube.modifiers) == 1
+    print(f"{'ok  ' if ok else 'FAIL'} uvs from structure on a live cage: {seams} seams on the cage, panels {pan.tolist()}")
+    if not ok: failures.append('uvs live cage')
+    for o in list(bpy.data.objects): bpy.data.objects.remove(o)
+    bpy.ops.mesh.primitive_cube_add(); o = bpy.context.active_object
+    bm = bmesh.new(); bm.from_mesh(o.data)
+    bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=1, use_grid_fill=True); bm.to_mesh(o.data); bm.free()
+    cage = np.array([v.co[:] for v in o.data.vertices])
+    m = o.modifiers.new('s', 'SUBSURF'); m.levels = 2; assert m.use_limit_surface
+    bpy.ops.object.modifier_apply(modifier=m.name)
+    bm = bmesh.new(); bm.from_mesh(o.data); bm.faces.ensure_lookup_table()
+    f = max(bm.faces, key=lambda f: f.calc_center_median().z); n = f.normal.copy()
+    e = bmesh.ops.extrude_discrete_faces(bm, faces=[f]); bmesh.ops.translate(bm, verts=list(e['faces'][0].verts), vec=n * 0.3)
+    bm.to_mesh(o.data); bm.free(); o.data.update()
+    o.select_set(True); bpy.context.view_layer.objects.active = o
+    r = bpy.ops.mesh.rqmesh_recover_base(partial=True, levels=2)
+    out = bpy.context.active_object; P = np.array([v.co[:] for v in out.data.vertices])
+    d = np.min(np.linalg.norm(P[:, None, :] - cage[None, :, :], axis=2), axis=0)
+    exact = int((d < 1e-5).sum())
+    # 16 of the 26 cage vertices are outside the kept part around the extruded face (as with the limit off);
+    # fitting plain Catmull-Clark found 1 of them, the rest up to 3% of a cage edge off
+    ok = 'FINISHED' in r and len(out.data.polygons) == 58 and exact >= 16
+    print(f"{'ok  ' if ok else 'FAIL'} keep edited parts on a limit-surface mesh: {len(out.data.polygons)} faces, "
+          f"{exact} of {len(cage)} cage vertices exact")
+    if not ok: failures.append('keep edited parts, limit surface')
+except Exception:
+    traceback.print_exc(); failures.append('live cage / limit surface raised')
+
 # the workflow panel: every plan draws, and every button points to a registered operator with valid presets
 from rqmesh import workflow as WF  # noqa: E402
 

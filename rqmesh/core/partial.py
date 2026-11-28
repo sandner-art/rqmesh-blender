@@ -11,13 +11,15 @@ the peeled face's edge, so the result is a closed, consistently oriented polygon
 
 Positions: for simple (linear) subdivision the cage vertices are where the grid has them.  For Catmull-Clark they are
 fitted by least squares on the rows whose whole stencil lies in the peeled region; cage vertices that are shared with
-kept geometry keep their position, so the kept part is not moved.  Which reading of an ambiguous grid to peel (a
+kept geometry keep their position, so the kept part is not moved.  'cc_limit' is Catmull-Clark followed by Blender's
+*Use Limit Surface* (on by default), which moves every vertex of the last level onto the limit surface: it is fitted
+through the limit stencils on the rows whose whole limit stencil lies in the peeled region, at the first level only.  Which reading of an ambiguous grid to peel (a
 mesh can usually be read as its cage or as a "dual") is chosen as in `subdiv`: an exact fit decides, otherwise fewer
 n-gons, unless that reading cannot pass as a subdivision while another can.
 """
 import numpy as np
 from collections import defaultdict, deque
-from .subdiv import subdiv_operator, Coo, cgls, LEVEL_TOL
+from .subdiv import subdiv_operator, limit_operator, Coo, cgls, LEVEL_TOL
 
 PAT = ('V', 'E', 'F', 'E')
 
@@ -134,16 +136,21 @@ def _peel(V, F, lab, fans, vf, ef, scheme, iters=400):
     for p, ring in fans.items():
         groups[scheme if isinstance(scheme, str) else scheme[p]][p] = ring
     mel = np.mean([np.linalg.norm(V[a] - V[b]) for (a, b) in ef if a in lab and b in lab]) if ef else 1.0
-    sq, nrow = 0.0, 0
+    sq, nrow, sq_gain, n_gain, n_free = 0.0, 0, 0.0, 0, 0
     info['fan_res'] = {}
     for sc, gf in groups.items():
-        Pb, pv, d, w, fan_res = _fit_group(V, gf, sc, vf, in_fan, drop_e, max(mel, 1e-30), iters)
+        Pb, pv, d, w, fan_res, d_cc = _fit_group(V, F, gf, sc, vf, ef, in_fan, drop_e, max(mel, 1e-30), iters)
         sq += float((d[w[:, 0] > 0] ** 2).sum()); nrow += int((w[:, 0] > 0).sum())
+        if sc == 'cc_limit':            # how far plain Catmull-Clark of the same cage is from those rows
+            sq_gain += float((d_cc[w[:, 0] > 0] ** 2).sum()); n_gain += int((w[:, 0] > 0).sum()); n_free += len(pv)
         info['exact_fans'] += sum(r < 1e-4 for r in fan_res.values()); info['fan_res'].update(fan_res)
         for i, v in enumerate(pv):
             if all(g in in_fan for g in vf[v]):          # shared with kept geometry: stays put
                 P[v] = Pb[i]
     info['residual_rel'] = float(np.sqrt(sq / nrow)) if nrow else 0.0
+    info['rows'] = nrow
+    info['limit_gain'] = float(np.sqrt(sq_gain / n_gain)) if n_gain else 0.0
+    info['limit_free'] = n_free
     remap = {v: i for i, v in enumerate(used)}
     Fout = [[remap[v] for v in f] for f in Fout_in]
     info['valid'] = _valid(Fout, F)
@@ -191,7 +198,7 @@ def _choose_reading(V, F, quads, vf, ef, deg, bnd, schemes, seeds):
     a whole exact fit first; then the reading with the most exactly fitting fans, when that is most of its fans
     (away from the edit the right reading fits exactly, a wrong one almost nowhere); otherwise fewer n-gons, unless
     that reading could not pass as a subdivision while another could (as in `subdiv`).  Returns (labels, fans,
-    scheme, residual) or None."""
+    scheme, residual, the peel of that fit when its fans were kept whole) or None."""
     cand_seeds = [quads[int(k * (len(quads) - 1) / max(1, seeds - 1))] for k in range(seeds)] if seeds > 1 else [quads[0]]
     uniq = {}
     for s_ in dict.fromkeys(cand_seeds):
@@ -202,11 +209,28 @@ def _choose_reading(V, F, quads, vf, ef, deg, bnd, schemes, seeds):
     if not uniq: return None
     top = max(len(f) for _, f in uniq.values())
     trials = []
-    for lab, fans in uniq.values():
-        if len(fans) < 0.5 * top: continue
+    cands = [(lab, fans) for lab, fans in uniq.values() if len(fans) >= 0.5 * top]
+    for lab, fans in cands:
         for sc in schemes:
-            info = _peel(V, F, lab, fans, vf, ef, sc)[4]
-            if info['valid']: trials.append((info['residual_rel'], sc, lab, fans, info))
+            if sc == 'cc_limit': continue
+            pe = _peel(V, F, lab, fans, vf, ef, sc); info = pe[4]
+            if info['valid']: trials.append((info['residual_rel'], sc, lab, fans, info, pe))
+    if 'cc_limit' in schemes and not any(t[0] < 1e-4 for t in trials):
+        # Blender's limit surface moves each vertex by about 1-2% of an edge, so it is tried only where no plain
+        # scheme fits exactly, and only on the readings that plain Catmull-Clark fits nearly as well as the best
+        cc_res = [t[0] for t in trials if t[1] == 'cc']
+        near = min(2 * LEVEL_TOL, 3 * min(cc_res) + 1e-3) if cc_res else None
+        for lab, fans in cands:
+            if near is not None and not any(t[3] is fans and t[1] == 'cc' and t[0] <= near for t in trials):
+                continue
+            pe = _peel(V, F, lab, fans, vf, ef, 'cc_limit'); info = pe[4]
+            # a limit fit proves something only with at least two whole rows per cage vertex it moves (a gridded
+            # hard-surface panel read as Catmull-Clark fitted 'exactly' on 33 rows for ~50 vertices), and only if
+            # it explains them clearly better than plain Catmull-Clark of the same cage (on flat, even grids the
+            # two agree)
+            if info['valid'] and info['rows'] >= 2 * info['limit_free'] > 0 and \
+                    info['limit_gain'] >= max(1e-4, 10 * info['residual_rel']):
+                trials.append((info['residual_rel'], 'cc_limit', lab, fans, info, pe))
     if not trials: return None
     ex = [t for t in trials if t[0] < 1e-4]
     if ex:
@@ -230,10 +254,10 @@ def _choose_reading(V, F, quads, vf, ef, deg, bnd, schemes, seeds):
     fr = t[4]['fan_res']
     if t[4]['exact_fans'] >= 0.5 * len(fans):
         fans = {p: r for p, r in fans.items() if fr.get(p, 0.0) <= 2 * LEVEL_TOL}
-    return (t[2], fans, t[1], t[0]) if fans else None
+    return (t[2], fans, t[1], t[0], t[5] if len(fans) == len(t[3]) else None) if fans else None
 
 
-def _fit_group(V, fans, scheme, vf, in_fan, drop_e, mel, iters):
+def _fit_group(V, F, fans, scheme, vf, ef, in_fan, drop_e, mel, iters):
     """Least-squares cage positions for a set of fans under one scheme, using only the rows whose whole stencil
     lies in the peeled region.  Returns (positions, base vertex ids, row residuals, row weights, exact fans)."""
     pv = sorted({v for ring in fans.values() for v, _, _ in ring})
@@ -251,49 +275,85 @@ def _fit_group(V, fans, scheme, vf, in_fan, drop_e, mel, iters):
                 Ev[key] = len(fine); fine.append(e); rows_ok.append(e in drop_e or len(vf[e]) == 2)
     for v in pv:
         Vv[loc[v]] = len(fine); fine.append(v); rows_ok.append(all(g in in_fan for g in vf[v]))
-    X = V[fine]
-    S = subdiv_operator(blf, len(pv), 'simple' if scheme == 'simple' else 'cc', Ev, Fv, Vv, len(fine))
+    X = V[fine]; nf = len(fine)
+    S = subdiv_operator(blf, len(pv), 'simple' if scheme == 'simple' else 'cc', Ev, Fv, Vv, nf)
     w = np.array(rows_ok, float)[:, None]
+    fw, bw = S.dot, S.tdot
+    if scheme == 'cc_limit':
+        # limit stencils on the peeled quads; a row is used when the row and every vertex of its stencil have all
+        # their faces peeled (so their subdivision rows are whole), as in subdiv, minus the rows next to valence-2
+        # vertices, where Blender's limit patches differ from the stencil
+        g2l = np.full(len(V), -1, np.int64); g2l[fine] = np.arange(nf)
+        inside = np.zeros(nf, bool)
+        for i, x in enumerate(fine):
+            inside[i] = all(g in in_fan for g in vf[x])
+        Lop = limit_operator([F[g] for g in in_fan], len(V))
+        m = g2l[Lop.r] >= 0
+        lr, lc, lv = g2l[Lop.r[m]], g2l[Lop.c[m]], Lop.v[m]
+        ok = inside.copy()
+        bad_row = np.zeros(nf, bool); np.logical_or.at(bad_row, lr, (lc < 0) | ~inside[np.maximum(lc, 0)])
+        ok &= ~bad_row
+        val = np.bincount(lr, minlength=nf)
+        deg, bnd = _degrees(ef)
+        for (a, b) in ef:
+            for v, u in ((a, b), (b, a)):
+                if deg[v] == 2 and v not in bnd and g2l[u] >= 0: ok[g2l[u]] = False
+        keep = lc >= 0
+        L = Coo(lr[keep], lc[keep], lv[keep], (nf, nf))
+        fw = lambda P: L.dot(S.dot(P)); bw = lambda Y: S.tdot(L.tdot(Y))
+        w = (ok & (val > 0)).astype(float)[:, None]
     Pb = V[pv].copy()
     if scheme != 'simple':
-        Pb = cgls(lambda Q: w * S.dot(Q), lambda Y: S.tdot(w * Y), w * X, Pb, iters=iters)
-    d = np.linalg.norm(S.dot(Pb) - X, axis=1) / mel
+        Pb = cgls(lambda Q: w * fw(Q), lambda Y: bw(w * Y), w * X, Pb, iters=iters)
+    d = np.linalg.norm(fw(Pb) - X, axis=1) / mel
+    d_cc = d if scheme != 'cc_limit' else np.linalg.norm(S.dot(Pb) - X, axis=1) / mel
+    w_cc = np.array(rows_ok, float)[:, None]
     fan_res = {}                  # a fan fits exactly when its face point and its fitted edge points do
     for bi, (p, ring) in enumerate(fans.items()):
-        rows = [Fv[bi]]; n = len(ring)
+        n = len(ring); rows = [Fv[bi]]
         for i in range(n):
             a, b = loc[ring[i][0]], loc[ring[(i + 1) % n][0]]
-            r_ = Ev[(min(a, b), max(a, b))]
-            if w[r_, 0] > 0: rows.append(r_)
-        fan_res[p] = float(d[rows].max())
-    return Pb, pv, d, w, fan_res
+            rows.append(Ev[(min(a, b), max(a, b))])
+        if scheme == 'cc_limit':
+            got = [r_ for r_ in rows if w[r_, 0] > 0]
+            # a fan next to kept geometry has no whole limit stencil: judge it by plain Catmull-Clark, which is off
+            # the limit by about 1-2% of an edge, far below a fan that only looks like a grid (along a loop cut)
+            fan_res[p] = float(d[got].max()) if got else float(d_cc[[r_ for r_ in rows if w_cc[r_, 0] > 0]].max())
+        else:
+            fan_res[p] = float(d[[rows[0]] + [r_ for r_ in rows[1:] if w[r_, 0] > 0]].max())
+    return Pb, pv, d, w, fan_res, d_cc
 
 
 def _ngon_excess(fans):
     return float(np.mean([max(0, len(r) - 4) for r in fans.values()])) if fans else 0.0
 
 
-def unsubdivide_partial(V, F, levels=1, schemes=('simple', 'cc'), seeds=3, log=None):
+def unsubdivide_partial(V, F, levels=1, schemes=('simple', 'cc', 'cc_limit'), seeds=3, log=None):
     """Peel up to `levels` levels where the mesh is still a subdivision grid; keep the rest.
     Returns dict(V, F, orig (output vertex -> input vertex), corner_src (per output face, the (input face, corner)
     each corner comes from -- for UVs and materials), cage_faces (number of leading faces of F that were peeled at
-    the last level), levels=[info per level])."""
+    the last level), levels=[info per level]).  'cc_limit' (Blender's Use Limit Surface) is tried at the first
+    level only: the limit moves only the vertices of the last level."""
     V = np.asarray(V, float); F = [list(map(int, f)) for f in F]
     orig = list(range(len(V))); out = []
     cur_cage = 0; csrc = [[(i, k) for k in range(len(f))] for i, f in enumerate(F)]
     for lev in range(levels):
         vf, ef = _rings(F); deg, bnd = _degrees(ef)
+        sch = tuple(schemes) if lev == 0 else tuple(x for x in schemes if x != 'cc_limit') or ('cc',)
         all_lab, all_fans, picked, by_fan = {}, {}, [], {}
         for comp in _face_components(F):
             quads = [i for i in comp if len(F[i]) == 4]
             if not quads: continue
-            got = _choose_reading(V, F, quads, vf, ef, deg, bnd, schemes, seeds)
+            got = _choose_reading(V, F, quads, vf, ef, deg, bnd, sch, seeds)
             if got is None: continue
-            lab, fans, sc, res = got
-            all_lab.update(lab); all_fans.update(fans); picked.append((len(fans), sc))
+            lab, fans, sc, res, done = got
+            all_lab.update(lab); all_fans.update(fans); picked.append((len(fans), sc, done))
             by_fan.update({p: sc for p in fans})
         if not all_fans: break
-        Vo, Fo, used, nb, info = _peel(V, F, all_lab, all_fans, vf, ef, by_fan)
+        if len(picked) == 1 and picked[0][2] is not None:    # one component, its chosen fit unchanged: reuse it
+            Vo, Fo, used, nb, info = picked[0][2]
+        else:
+            Vo, Fo, used, nb, info = _peel(V, F, all_lab, all_fans, vf, ef, by_fan)
         if not info['valid']: break
         sc = info['scheme']
         res = info['residual_rel']; fans = all_fans

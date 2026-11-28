@@ -54,7 +54,7 @@ Without *Surface edited after subdividing*, Recover stops at the first level tha
 Two limits:
 
 - **Concave n-gons fold.** Booleans leave C-shaped n-gons around holes. The simple subdivision puts the n-gon's centre point at its average position, which is outside such a face, and the quads around it fold (all four of our boolean's n-gons: 18 folds). Cut such n-gons into convex pieces before gridding.
-- **Changed the topology on the grid** (extrude, inset, loop cut, knife, bevel, deleted faces)? Plain Recover then finds nothing, but **Recover Base Cage with *Keep edited parts*** peels everything that is still a grid and keeps what you changed as it is. Each recovered face that meets kept geometry gets an extra vertex on the shared edge, so there are no holes or T-junctions. On five hard-surface models with one such edit each, a median 96% of the original faces came back (64–91% on a small 11-face panel, where each kept face is a big share); a loop cut costs more, because it cuts through every face along its loop. UVs, materials, vertex groups and the armature are kept. No Subdivision modifier is added, since it would subdivide the kept parts again.
+- **Changed the topology on the grid** (extrude, inset, loop cut, knife, bevel, deleted faces)? Plain Recover then finds nothing, but **Recover Base Cage with *Keep edited parts*** peels everything that is still a grid and keeps what you changed as it is. Each recovered face that meets kept geometry gets an extra vertex on the shared edge, so there are no holes or T-junctions. On five hard-surface models with one such edit each, a median 96% of the original faces came back (64–91% on a small 11-face panel, where each kept face is a big share); a loop cut costs more, because it cuts through every face along its loop. UVs, materials, vertex groups and the armature are kept. No Subdivision modifier is added, since it would subdivide the kept parts again. It also works when the mesh was subdivided with *Use Limit Surface* (Blender's default): the recovered cage vertices come back exactly there too.
 
 **A rigged model.** Every tool keeps the rig: the Armature modifier, the parent and the vertex groups. Recover Base Cage (also with *Keep edited parts*) copies each vertex's weights exactly from the vertex it came from. Simplify, Fix Poles, Quad Caps and Remesh make new vertices, so they interpolate the weights from the closest point of the original surface, as Blender's *Data Transfer* does with *Nearest Face Interpolated*.
 
@@ -78,7 +78,11 @@ Two limits:
 | **Panels** | Per-panel textures | Every cage face is its own island, at its true size. |
 | **Parts** | Hard-surface models | Cylinders are unwrapped around their axis with the seam on the inner side. Caps and other pieces are box-projected in their own frame. |
 
-The subdivided-mesh methods need an all-quad mesh made with Catmull-Clark or Simple subdivision.
+The subdivided-mesh methods need an all-quad mesh made with Catmull-Clark or Simple subdivision, **or a cage with a Subdivision modifier**. On a cage, RQMesh lays out the cage itself (set *Levels* if you want it to look for levels in the cage instead). The seams, the UV map, `rqmesh_panel` and `rqmesh_trim_band` go on the cage, and the modifier carries them to the subdivided surface.
+
+*Trim sheet*, *Straight loops* and *Panels* lay out a cage about as well as the applied mesh: on the monkey head and a gridded cube, the distortion was within 2% and every face stayed inside its trim band. *Cage seams* cuts the same seams either way, but Blender's Unwrap of a cage stretches more: on the monkey head (a cage at Subdivision level 2), 21–26% of the area had an angle ratio above 1.25, against 0% when the modifier was applied first. So, with *Cage seams*:
+- for texturing, apply the modifier first;
+- for seams only, use the cage. Seams are what QuadPlate and Grit use (see *With QuadPlate and Grit*).
 
 **Measured** against Blender's tools on the same meshes, with the same metrics:
 - **8 hard-surface panels, subdivided twice:** *Cage seams* beat Smart UV Project on every measure:
@@ -177,6 +181,17 @@ On our test lamp without pins the joints came out wrong; with three helper cylin
 Keep parts that move as separate objects or pieces, and add helpers where a hinge is hidden.
 
 **Not yet:** joint limits (it sets no rotation ranges), telescopic square tubes, gears, chains, cables and flexible parts. The tool also stores `rqmesh_part` (a face attribute) and `rqmesh_parts` (colours) on your meshes; delete them if you don't need them.
+
+## With QuadPlate and Grit
+
+[QuadPlate](https://github.com/sandner-art/quadplate) builds panels and skins from lines on a subdivision cage. [Grit](https://github.com/sandner-art/grit) makes wear textures and game-ready UVs. RQMesh works with both through what it stores on the mesh (the cage, seams, attributes), so none of the three needs the others installed.
+
+- **A subdivided mesh without its cage** (applied, or imported): run **Recover Base Cage** (with *Add Subdivision modifier*, on by default). QuadPlate can then use it as its cage. On the monkey head, the 436-face cage came back exactly, and QuadPlate's plates on it matched plates built on the original.
+- **Panel lines from structure:** on the cage (with its Subdivision modifier), run **UVs from Structure › Cage seams**. Then, in QuadPlate's line sources, enable *Seams*.
+  - For *Plates*, set *Merge up to* to 0. On the monkey head, this gave 152 regions, of which 134 were built (against 78 of 96 with QuadPlate's *Face Angle* lines), in about half the time.
+  - For *Skin*, use 0.5–1. The monkey head's skin built complete, with no repairs.
+- **Game UVs:** run **Cage seams**, then Grit's Game UV with *Seams + Sharp Edges*. On five test meshes this gave equal or fewer islands than Grit's default and more even texel density (for example 61 → 30 islands).
+- **Don't run Recover on QuadPlate's output.** The grooves and gaps of a skin break the subdivision grid next to every line, and QuadPlate keeps its cage anyway.
 
 ## What not to do
 

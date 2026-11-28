@@ -27,3 +27,7 @@ ids `mesh.rqmesh_*`; panel *View3D › Sidebar › RQMesh*.
   meshes), and an optional worn-paint material.
 - Trim sheet: *Join strips* (adjacent strips fill taller bands). Surface Masks: 'rqmesh_exposure' (ambient
   occlusion, NumPy) and 'rqmesh_weather' (open and facing up), used by the worn-paint material.
+- UVs from Structure also works on a cage with a Subdivision modifier: seams, UVs and panel data go on the cage
+  (read by QuadPlate's *Seams* line source and Grit's *Seams + Sharp Edges*).
+- Keep edited parts: exact on meshes subdivided with *Use Limit Surface* (Blender's default). Before, no cage vertex
+  came back exactly there (median 1.6–1.9% of a cage edge off), and on Suzanne 13% fewer cage faces came back.
