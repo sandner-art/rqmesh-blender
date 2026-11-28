@@ -1,17 +1,9 @@
 # Changelog
 
-## 0.1.0 — unreleased
+## 0.2.0 — 2026-11-28
 
-First public version (formerly the internal "RQM Lab" add-on, research rounds 1–13). Extension id `rqmesh`; operator
-ids `mesh.rqmesh_*`; panel *View3D › Sidebar › RQMesh*.
+Research rounds 14–20: edited and rigged meshes, rigging, UVs and surface masks, QuadPlate and Grit.
 
-- Simplify by Edge Rings (presets, transitions, isolation loops around openings and selected regions).
-- Fix Poles (refills, guarded isolation rings), Select Poles, Select Isolation Rings.
-- Recover Base Cage (Catmull-Clark, simple, Loop, midpoint; creases and UVs), Analyze Structure.
-- Quad Caps, Detect Features, Detect Symmetry, Deformation Field.
-- Remesh with the optional QuadWild-BiMDF back-end; back-end manager (install from file; download in the self-hosted
-  build); result becomes the active object.
-- Stored attribute names renamed to `rqmesh_*` (`rqmesh_feature`, `rqmesh_field`, `rqmesh_strain`, …).
 - Recover Base Cage: *Surface edited after subdividing* with *Levels*, and *Keep edited parts* for topology edits.
 - Rigged meshes: every tool keeps the Armature modifier, the parent and the vertex groups. Recover copies the weights
   exactly; Simplify, Fix Poles, Quad Caps and Remesh (QuadWild and QuadriFlow) interpolate them on the source surface.
@@ -31,3 +23,16 @@ ids `mesh.rqmesh_*`; panel *View3D › Sidebar › RQMesh*.
   (read by QuadPlate's *Seams* line source and Grit's *Seams + Sharp Edges*).
 - Keep edited parts: exact on meshes subdivided with *Use Limit Surface* (Blender's default). Before, no cage vertex
   came back exactly there (median 1.6–1.9% of a cage edge off), and on Suzanne 13% fewer cage faces came back.
+
+## 0.1.0 — 2026-11-17
+
+First public version (formerly the internal "RQM Lab" add-on, research rounds 1–13). Extension id `rqmesh`; operator
+ids `mesh.rqmesh_*`; panel *View3D › Sidebar › RQMesh*.
+
+- Simplify by Edge Rings (presets, transitions, isolation loops around openings and selected regions).
+- Fix Poles (refills, guarded isolation rings), Select Poles, Select Isolation Rings.
+- Recover Base Cage (Catmull-Clark, simple, Loop, midpoint; creases and UVs), Analyze Structure.
+- Quad Caps, Detect Features, Detect Symmetry, Deformation Field.
+- Remesh with the optional QuadWild-BiMDF back-end; back-end manager (install from file; download in the self-hosted
+  build); result becomes the active object.
+- Stored attribute names renamed to `rqmesh_*` (`rqmesh_feature`, `rqmesh_field`, `rqmesh_strain`, …).

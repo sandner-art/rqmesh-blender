@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "rqmesh"
-version = "0.1.0"
+version = "0.2.0"
 name = "RQMesh"
 tagline = "Structure-aware quad simplification, pole fixing and retopology"
 maintainer = "Daniel Sandner <134306627+sandner-art@users.noreply.github.com>"
